@@ -226,7 +226,8 @@ class TestContextProcessors:
 
         assert "django.contrib.messages.context_processors" in modules
         assert "cl.lib.context_processors" in modules
-        assert len(modules) == 4
+        # 3 unique modules (cl.lib.context_processors appears twice)
+        assert len(modules) == 3
 
 
 class TestSettingsDetection:
