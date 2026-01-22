@@ -1,0 +1,47 @@
+[project]
+name = "django-cloudfront-invalidator"
+version = "0.1.0"
+description = "GitHub Action to analyze Django PR changes and create CloudFront cache invalidations"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [
+    {name = "mlissner"}
+]
+keywords = ["django", "cloudfront", "cache", "invalidation", "github-action"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: Django",
+    "Framework :: Django :: 4.0",
+    "Framework :: Django :: 4.1",
+    "Framework :: Django :: 4.2",
+    "Framework :: Django :: 5.0",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+
+[project.urls]
+Homepage = "https://github.com/mlissner/django-invalidator"
+Repository = "https://github.com/mlissner/django-invalidator"
+Issues = "https://github.com/mlissner/django-invalidator/issues"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.uv]
+dev-dependencies = [
+    "django>=4.0",
+    "pytest>=7.0",
+    "pytest-django>=4.5",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]

@@ -1,0 +1,43 @@
+# Example GitHub Actions workflow for Django CloudFront Invalidator
+#
+# Copy this file to your repository's .github/workflows/ directory
+# and customize the settings as needed.
+
+name: CloudFront Cache Invalidation
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [main, master]
+
+jobs:
+  invalidate-cache:
+    # Only run when PR is merged (not just closed)
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Invalidate CloudFront Cache
+        uses: mlissner/django-invalidator@v1
+        with:
+          # Required: Your Django settings module
+          django-settings-module: 'myproject.settings'
+
+          # Required: Your CloudFront distribution ID
+          cloudfront-distribution-id: ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }}
+
+          # Optional: Working directory if Django project is not at repo root
+          # working-directory: 'backend'
+
+          # Optional: Set to 'true' to only show what would be invalidated
+          # dry-run: 'false'
+
+          # Optional: AWS region (defaults to us-east-1)
+          # aws-region: 'us-east-1'
+        env:
+          # AWS credentials from your repository secrets
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}

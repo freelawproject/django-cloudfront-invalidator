@@ -1,0 +1,201 @@
+name: 'Django CloudFront Invalidator'
+description: 'Analyzes PR changes in Django projects and creates CloudFront cache invalidations for affected URLs'
+author: 'mlissner'
+
+branding:
+  icon: 'refresh-cw'
+  color: 'orange'
+
+inputs:
+  django-settings-module:
+    description: 'Django settings module path (e.g., "myproject.settings")'
+    required: true
+  cloudfront-distribution-id:
+    description: 'CloudFront distribution ID'
+    required: true
+  working-directory:
+    description: 'Path to Django project root'
+    required: false
+    default: '.'
+  dry-run:
+    description: 'If true, only output paths without creating invalidation'
+    required: false
+    default: 'false'
+  aws-region:
+    description: 'AWS region'
+    required: false
+    default: 'us-east-1'
+
+outputs:
+  invalidation-id:
+    description: 'The CloudFront invalidation ID (if created)'
+    value: ${{ steps.invalidate.outputs.invalidation_id }}
+  paths:
+    description: 'JSON array of paths that were invalidated'
+    value: ${{ steps.analyze.outputs.paths }}
+  skipped:
+    description: 'Whether invalidation was skipped due to labels'
+    value: ${{ steps.check-labels.outputs.skipped }}
+
+runs:
+  using: 'composite'
+  steps:
+    # Step 0: Check PR labels for fast paths
+    - name: Check PR labels
+      id: check-labels
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        ${{ github.action_path }}/scripts/check_labels.sh
+
+    # Fast path: invalidate-none - exit immediately
+    - name: Exit early (invalidate-none)
+      if: steps.check-labels.outputs.action == 'none'
+      shell: bash
+      run: |
+        echo "Label 'invalidate-none' detected. Skipping all invalidation."
+        exit 0
+
+    # Fast path: invalidate-all - just run AWS CLI
+    - name: Invalidate all (invalidate-all label)
+      if: steps.check-labels.outputs.action == 'all'
+      id: invalidate-all
+      shell: bash
+      env:
+        AWS_ACCESS_KEY_ID: ${{ env.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ env.AWS_SECRET_ACCESS_KEY }}
+        AWS_REGION: ${{ inputs.aws-region }}
+        DISTRIBUTION_ID: ${{ inputs.cloudfront-distribution-id }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      run: |
+        echo "Label 'invalidate-all' detected. Invalidating all paths."
+        if [ "$DRY_RUN" = "true" ]; then
+          echo "DRY RUN: Would invalidate /*"
+          echo "paths=[\"/*\"]" >> $GITHUB_OUTPUT
+          exit 0
+        fi
+
+        RESULT=$(aws cloudfront create-invalidation \
+          --distribution-id "$DISTRIBUTION_ID" \
+          --paths "/*" \
+          --query 'Invalidation.Id' \
+          --output text)
+
+        echo "invalidation_id=$RESULT" >> $GITHUB_OUTPUT
+        echo "paths=[\"/*\"]" >> $GITHUB_OUTPUT
+        echo "Created invalidation: $RESULT"
+
+    # Normal path: Full analysis
+    - name: Detect Python version
+      if: steps.check-labels.outputs.action == 'analyze'
+      id: python-version
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        # Try .python-version first
+        if [ -f ".python-version" ]; then
+          VERSION=$(cat .python-version | tr -d '[:space:]')
+          echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "Detected Python version from .python-version: $VERSION"
+          exit 0
+        fi
+
+        # Try pyproject.toml
+        if [ -f "pyproject.toml" ]; then
+          # Look for requires-python or python version spec
+          VERSION=$(grep -E "^requires-python|python\s*=" pyproject.toml | head -1 | grep -oE "[0-9]+\.[0-9]+(\.[0-9]+)?" | head -1)
+          if [ -n "$VERSION" ]; then
+            echo "version=$VERSION" >> $GITHUB_OUTPUT
+            echo "Detected Python version from pyproject.toml: $VERSION"
+            exit 0
+          fi
+        fi
+
+        # Default to 3.11
+        echo "version=3.11" >> $GITHUB_OUTPUT
+        echo "No Python version detected, defaulting to 3.11"
+
+    - name: Setup uv
+      if: steps.check-labels.outputs.action == 'analyze'
+      uses: astral-sh/setup-uv@v4
+      with:
+        version: "latest"
+
+    - name: Setup Python
+      if: steps.check-labels.outputs.action == 'analyze'
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ steps.python-version.outputs.version }}
+
+    - name: Cache uv venv
+      if: steps.check-labels.outputs.action == 'analyze'
+      uses: actions/cache@v4
+      with:
+        path: |
+          ${{ inputs.working-directory }}/.venv
+          ~/.cache/uv
+        key: uv-venv-${{ runner.os }}-${{ hashFiles(format('{0}/uv.lock', inputs.working-directory)) }}
+        restore-keys: |
+          uv-venv-${{ runner.os }}-
+
+    - name: Install dependencies
+      if: steps.check-labels.outputs.action == 'analyze'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        uv sync
+
+    - name: Inject management command
+      if: steps.check-labels.outputs.action == 'analyze'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        WORKING_DIR: ${{ inputs.working-directory }}
+      run: |
+        ${{ github.action_path }}/scripts/inject_command.sh
+
+    - name: Get changed files
+      if: steps.check-labels.outputs.action == 'analyze'
+      id: changed-files
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        # Get the list of changed files in this PR
+        if [ -n "${{ github.event.pull_request.number }}" ]; then
+          FILES=$(gh pr view ${{ github.event.pull_request.number }} --json files --jq '.files[].path' | tr '\n' ' ')
+        else
+          # For push events, compare with parent commit
+          FILES=$(git diff --name-only HEAD~1 | tr '\n' ' ')
+        fi
+        echo "files=$FILES" >> $GITHUB_OUTPUT
+        echo "Changed files: $FILES"
+
+    - name: Analyze and find invalidation paths
+      if: steps.check-labels.outputs.action == 'analyze'
+      id: analyze
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        DJANGO_SETTINGS_MODULE: ${{ inputs.django-settings-module }}
+        CHANGED_FILES: ${{ steps.changed-files.outputs.files }}
+      run: |
+        # Run the management command to find paths to invalidate
+        PATHS=$(uv run python manage.py find_invalidation_paths --changed-files $CHANGED_FILES --output json)
+        echo "paths=$PATHS" >> $GITHUB_OUTPUT
+        echo "Paths to invalidate: $PATHS"
+
+    - name: Create CloudFront invalidation
+      if: steps.check-labels.outputs.action == 'analyze'
+      id: invalidate
+      shell: bash
+      env:
+        AWS_ACCESS_KEY_ID: ${{ env.AWS_ACCESS_KEY_ID }}
+        AWS_SECRET_ACCESS_KEY: ${{ env.AWS_SECRET_ACCESS_KEY }}
+        AWS_REGION: ${{ inputs.aws-region }}
+        DISTRIBUTION_ID: ${{ inputs.cloudfront-distribution-id }}
+        PATHS: ${{ steps.analyze.outputs.paths }}
+        DRY_RUN: ${{ inputs.dry-run }}
+      run: |
+        ${{ github.action_path }}/scripts/run_invalidation.sh
