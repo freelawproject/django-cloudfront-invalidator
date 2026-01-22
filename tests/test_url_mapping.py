@@ -6,7 +6,7 @@ import pytest
 class TestUrlViewMapping:
     """Test the URL -> View mapping phase."""
 
-    def test_build_url_view_map(self, django_setup):
+    def test_build_url_view_map(self):
         """Test that URL patterns are correctly mapped to views."""
         from django.urls import get_resolver
 
@@ -17,7 +17,7 @@ class TestUrlViewMapping:
         patterns = list(resolver.url_patterns)
         assert len(patterns) > 0
 
-    def test_function_view_mapping(self, django_setup):
+    def test_function_view_mapping(self):
         """Test that function-based views are correctly identified."""
         from django.urls import reverse
 
@@ -25,7 +25,7 @@ class TestUrlViewMapping:
         url = reverse("myapp:home")
         assert url == "/"
 
-    def test_class_view_mapping(self, django_setup):
+    def test_class_view_mapping(self):
         """Test that class-based views are correctly identified."""
         from django.urls import reverse
 
@@ -33,7 +33,7 @@ class TestUrlViewMapping:
         url = reverse("myapp:article-list")
         assert url == "/articles/"
 
-    def test_parameterized_url_mapping(self, django_setup):
+    def test_parameterized_url_mapping(self):
         """Test URL patterns with parameters."""
         from django.urls import reverse
 
@@ -49,7 +49,7 @@ class TestUrlViewMapping:
 class TestViewIdentifier:
     """Test view identifier extraction."""
 
-    def test_get_function_view_identifier(self, django_setup):
+    def test_get_function_view_identifier(self):
         """Test getting identifier for function-based views."""
         from django.urls import get_resolver
         from django.urls.resolvers import URLPattern
@@ -70,7 +70,7 @@ class TestViewIdentifier:
                             assert callback.__name__ is not None
                             return
 
-    def test_get_class_view_identifier(self, django_setup):
+    def test_get_class_view_identifier(self):
         """Test getting identifier for class-based views."""
         from django.urls import get_resolver
         from django.urls.resolvers import URLPattern
