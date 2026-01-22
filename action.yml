@@ -1,6 +1,6 @@
 name: 'Django CloudFront Invalidator'
 description: 'Analyzes PR changes in Django projects and creates CloudFront cache invalidations for affected URLs'
-author: 'mlissner'
+author: 'freelawproject'
 
 branding:
   icon: 'refresh-cw'

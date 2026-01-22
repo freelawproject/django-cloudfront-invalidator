@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: mlissner/django-invalidator@v1
+      - uses: freelawproject/django-cloudfront-invalidator@v1
         with:
           django-settings-module: 'myproject.settings'
           cloudfront-distribution-id: ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }}
@@ -99,7 +99,7 @@ Both labels skip Python setup entirely, making them very fast.
 If your settings require environment variables (common with django-environ), pass them in the workflow:
 
 ```yaml
-- uses: mlissner/django-invalidator@v1
+- uses: freelawproject/django-cloudfront-invalidator@v1
   with:
     django-settings-module: 'config.settings.production'
     cloudfront-distribution-id: ${{ secrets.CLOUDFRONT_DISTRIBUTION_ID }}
