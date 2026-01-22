@@ -3,15 +3,24 @@ Django management command to find CloudFront invalidation paths based on changed
 
 This command analyzes Django URL patterns, builds a dependency graph of Python files,
 and traces changed files to determine which URLs need to be invalidated.
+
+Handles corner cases including:
+- Custom URL converters
+- Django REST Framework routers and ViewSets
+- Complex regex patterns (character classes, optional groups)
+- TemplateResponse with template lists
+- RedirectView endpoints
+- Dynamic template selection (get_template_names)
+- Context processor changes
+- Split settings modules
 """
 
 import ast
 import json
-import os
 import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from django.core.management.base import BaseCommand, CommandError
 from django.urls import URLPattern, URLResolver, get_resolver
@@ -53,28 +62,41 @@ class Command(BaseCommand):
 
         # Phase 1: Build URL -> View map
         self.log("Phase 1: Building URL -> View map...")
-        url_view_map = self._build_url_view_map()
-        self.log(f"  Found {len(url_view_map)} URL patterns")
+        url_view_map, redirect_urls = self._build_url_view_map()
+        self.log(f"  Found {len(url_view_map)} view URL patterns")
+        self.log(f"  Found {len(redirect_urls)} redirect URL patterns")
 
         # Phase 2: Build dependency graph
         self.log("Phase 2: Building dependency graph...")
-        dependency_graph = self._build_dependency_graph()
+        dependency_graph, settings_files = self._build_dependency_graph()
         self.log(f"  Analyzed {len(dependency_graph)} Python files")
+        self.log(f"  Identified {len(settings_files)} settings files")
 
         # Phase 3: Extract template references
         self.log("Phase 3: Extracting template references...")
         template_view_map = self._extract_template_references(url_view_map)
         self.log(f"  Found {len(template_view_map)} template -> view mappings")
 
-        # Phase 4: Trace changed files to URLs
-        self.log("Phase 4: Tracing changed files to URLs...")
+        # Phase 4: Identify context processors
+        self.log("Phase 4: Identifying context processors...")
+        context_processors = self._get_context_processors()
+        self.log(f"  Found {len(context_processors)} context processors")
+
+        # Phase 5: Trace changed files to URLs
+        self.log("Phase 5: Tracing changed files to URLs...")
         affected_urls = self._trace_changed_files(
-            changed_files, url_view_map, dependency_graph, template_view_map
+            changed_files,
+            url_view_map,
+            redirect_urls,
+            dependency_graph,
+            template_view_map,
+            context_processors,
+            settings_files,
         )
         self.log(f"  Found {len(affected_urls)} affected URL patterns")
 
-        # Phase 5: Convert URLs to CloudFront paths
-        self.log("Phase 5: Converting URLs to CloudFront paths...")
+        # Phase 6: Convert URLs to CloudFront paths
+        self.log("Phase 6: Converting URLs to CloudFront paths...")
         cloudfront_paths = self._convert_to_cloudfront_paths(affected_urls)
         self.log(f"  Generated {len(cloudfront_paths)} CloudFront paths")
 
@@ -97,25 +119,29 @@ class Command(BaseCommand):
     # Phase 1: Build URL -> View Map
     # =========================================================================
 
-    def _build_url_view_map(self) -> Dict[str, List[str]]:
+    def _build_url_view_map(self) -> Tuple[Dict[str, List[str]], Set[str]]:
         """
         Build a mapping of view functions/classes to their URL patterns.
 
         Returns:
-            Dict mapping view identifiers to lists of URL patterns
+            Tuple of:
+            - Dict mapping view identifiers to lists of URL patterns
+            - Set of redirect URL patterns (no view, but valid endpoints)
         """
         resolver = get_resolver()
         url_view_map = defaultdict(list)
+        redirect_urls = set()
 
-        self._extract_url_patterns(resolver, "", url_view_map)
+        self._extract_url_patterns(resolver, "", url_view_map, redirect_urls)
 
-        return dict(url_view_map)
+        return dict(url_view_map), redirect_urls
 
     def _extract_url_patterns(
         self,
         resolver: URLResolver,
         prefix: str,
         url_view_map: Dict[str, List[str]],
+        redirect_urls: Set[str],
     ):
         """Recursively extract URL patterns from a resolver."""
         for pattern in resolver.url_patterns:
@@ -129,12 +155,42 @@ class Command(BaseCommand):
 
             if isinstance(pattern, URLResolver):
                 # Recurse into nested resolvers (includes)
-                self._extract_url_patterns(pattern, full_pattern, url_view_map)
+                self._extract_url_patterns(
+                    pattern, full_pattern, url_view_map, redirect_urls
+                )
             elif isinstance(pattern, URLPattern):
-                # Get the view identifier
-                view_id = self._get_view_identifier(pattern)
-                if view_id:
-                    url_view_map[view_id].append(full_pattern)
+                # Check if it's a redirect view
+                if self._is_redirect_view(pattern):
+                    redirect_urls.add(full_pattern)
+                else:
+                    # Get the view identifier
+                    view_id = self._get_view_identifier(pattern)
+                    if view_id:
+                        url_view_map[view_id].append(full_pattern)
+
+    def _is_redirect_view(self, pattern: URLPattern) -> bool:
+        """Check if a URL pattern uses RedirectView."""
+        callback = pattern.callback
+        if callback is None:
+            return False
+
+        # Check for RedirectView class
+        if hasattr(callback, "view_class"):
+            view_class = callback.view_class
+            # Check class name and common redirect view patterns
+            class_name = view_class.__name__
+            if "Redirect" in class_name:
+                return True
+            # Check if it inherits from RedirectView
+            try:
+                from django.views.generic import RedirectView
+
+                if issubclass(view_class, RedirectView):
+                    return True
+            except ImportError:
+                pass
+
+        return False
 
     def _get_view_identifier(self, pattern: URLPattern) -> Optional[str]:
         """Get a unique identifier for a view function or class."""
@@ -143,10 +199,16 @@ class Command(BaseCommand):
         if callback is None:
             return None
 
-        # Handle class-based views
+        # Handle class-based views (including DRF ViewSets)
         if hasattr(callback, "view_class"):
             view_class = callback.view_class
             return f"{view_class.__module__}.{view_class.__name__}"
+
+        # Handle DRF ViewSet actions
+        if hasattr(callback, "cls"):
+            # This is a ViewSet action
+            viewset_class = callback.cls
+            return f"{viewset_class.__module__}.{viewset_class.__name__}"
 
         # Handle function-based views
         if hasattr(callback, "__module__") and hasattr(callback, "__name__"):
@@ -158,18 +220,26 @@ class Command(BaseCommand):
             if hasattr(wrapped, "__module__") and hasattr(wrapped, "__name__"):
                 return f"{wrapped.__module__}.{wrapped.__name__}"
 
+        # Handle partial functions (common in DRF)
+        if hasattr(callback, "func"):
+            func = callback.func
+            if hasattr(func, "__module__") and hasattr(func, "__name__"):
+                return f"{func.__module__}.{func.__name__}"
+
         return None
 
     # =========================================================================
     # Phase 2: Build Dependency Graph
     # =========================================================================
 
-    def _build_dependency_graph(self) -> Dict[str, Set[str]]:
+    def _build_dependency_graph(self) -> Tuple[Dict[str, Set[str]], Set[str]]:
         """
         Build a reverse dependency graph of Python files.
 
         Returns:
-            Dict mapping file paths to sets of files that import them
+            Tuple of:
+            - Dict mapping file paths to sets of files that import them
+            - Set of settings file paths (for special handling)
         """
         from django.conf import settings
 
@@ -186,25 +256,39 @@ class Command(BaseCommand):
             if module_path:
                 module_to_file[module_path] = str(file_path)
 
+        # Identify settings files (files in settings/ directory or named settings.py)
+        settings_files = set()
+        for file_path in python_files:
+            if "settings" in file_path.parts or file_path.name == "settings.py":
+                settings_files.add(str(file_path))
+
         # Build reverse dependency graph
         reverse_deps = defaultdict(set)
 
         for file_path in python_files:
             try:
-                imports = self._extract_imports(file_path)
+                imports, has_star_import = self._extract_imports_with_star_detection(
+                    file_path
+                )
                 file_str = str(file_path)
 
                 for imported_module in imports:
                     # Find the file that provides this module
-                    imported_file = self._resolve_import(
-                        imported_module, module_to_file
-                    )
+                    imported_file = self._resolve_import(imported_module, module_to_file)
                     if imported_file:
                         reverse_deps[imported_file].add(file_str)
+
+                        # Handle star imports from settings
+                        if has_star_import and imported_file in settings_files:
+                            # This file depends on all files in the settings package
+                            for settings_file in settings_files:
+                                if settings_file != file_str:
+                                    reverse_deps[settings_file].add(file_str)
+
             except Exception as e:
                 self.log(f"  Warning: Could not parse {file_path}: {e}")
 
-        return dict(reverse_deps)
+        return dict(reverse_deps), settings_files
 
     def _file_to_module(self, file_path: Path, base_dir: Path) -> Optional[str]:
         """Convert a file path to a Python module path."""
@@ -227,9 +311,17 @@ class Command(BaseCommand):
         except ValueError:
             return None
 
-    def _extract_imports(self, file_path: Path) -> Set[str]:
-        """Extract all imports from a Python file."""
+    def _extract_imports_with_star_detection(
+        self, file_path: Path
+    ) -> Tuple[Set[str], bool]:
+        """
+        Extract all imports from a Python file and detect star imports.
+
+        Returns:
+            Tuple of (set of imported modules, whether file has star imports)
+        """
         imports = set()
+        has_star_import = False
 
         try:
             with open(file_path, "r", encoding="utf-8") as f:
@@ -244,15 +336,17 @@ class Command(BaseCommand):
                 elif isinstance(node, ast.ImportFrom):
                     if node.module:
                         imports.add(node.module)
-                        # Also add the full paths of imported names
+                        # Check for star import
                         for alias in node.names:
-                            if alias.name != "*":
+                            if alias.name == "*":
+                                has_star_import = True
+                            else:
                                 imports.add(f"{node.module}.{alias.name}")
 
         except SyntaxError:
             pass  # Skip files with syntax errors
 
-        return imports
+        return imports, has_star_import
 
     def _resolve_import(
         self, module_path: str, module_to_file: Dict[str, str]
@@ -313,15 +407,16 @@ class Command(BaseCommand):
         """Convert a module path to a file path."""
         parts = module_path.split(".")
         # Try as a file first
-        file_path = base_dir / "/".join(parts[:-1]) / f"{parts[-1]}.py"
+        if len(parts) > 1:
+            file_path = base_dir / "/".join(parts[:-1]) / f"{parts[-1]}.py"
+            if file_path.exists():
+                return file_path
+        # Try direct path
+        file_path = base_dir / "/".join(parts) + ".py"
         if file_path.exists():
             return file_path
         # Try as a package
         file_path = base_dir / "/".join(parts) / "__init__.py"
-        if file_path.exists():
-            return file_path
-        # Try direct path
-        file_path = base_dir / "/".join(parts) + ".py"
         if file_path.exists():
             return file_path
         return None
@@ -341,60 +436,145 @@ class Command(BaseCommand):
                 if isinstance(node, ast.Assign):
                     for target in node.targets:
                         if isinstance(target, ast.Name) and target.id == "template_name":
-                            if isinstance(node.value, ast.Constant):
-                                templates.add(node.value.value)
+                            templates.update(self._extract_template_value(node.value))
 
-                # Look for render() calls
+                # Look for render() and TemplateResponse() calls
                 elif isinstance(node, ast.Call):
-                    func = node.func
-                    if isinstance(func, ast.Name) and func.id == "render":
-                        # render(request, 'template.html', ...)
-                        if len(node.args) >= 2:
-                            template_arg = node.args[1]
-                            if isinstance(template_arg, ast.Constant):
-                                templates.add(template_arg.value)
-                    elif isinstance(func, ast.Attribute) and func.attr == "render":
-                        # response.render() or similar
-                        pass
-
-                # Look for TemplateResponse instantiation
-                elif isinstance(node, ast.Call):
-                    func = node.func
-                    if isinstance(func, ast.Name) and func.id == "TemplateResponse":
-                        if len(node.args) >= 2:
-                            template_arg = node.args[1]
-                            if isinstance(template_arg, ast.Constant):
-                                templates.add(template_arg.value)
-                    elif isinstance(func, ast.Attribute) and func.attr == "TemplateResponse":
-                        if len(node.args) >= 2:
-                            template_arg = node.args[1]
-                            if isinstance(template_arg, ast.Constant):
-                                templates.add(template_arg.value)
+                    templates.update(self._extract_templates_from_call(node))
 
                 # Look for class attribute definitions
                 elif isinstance(node, ast.ClassDef):
                     for item in node.body:
                         if isinstance(item, ast.Assign):
                             for target in item.targets:
-                                if isinstance(target, ast.Name) and target.id == "template_name":
-                                    if isinstance(item.value, ast.Constant):
-                                        templates.add(item.value.value)
+                                if (
+                                    isinstance(target, ast.Name)
+                                    and target.id == "template_name"
+                                ):
+                                    templates.update(
+                                        self._extract_template_value(item.value)
+                                    )
+
+                    # Look for get_template_names method
+                    for item in node.body:
+                        if isinstance(item, ast.FunctionDef):
+                            if item.name == "get_template_names":
+                                templates.update(
+                                    self._extract_templates_from_function(item)
+                                )
 
         except SyntaxError:
             pass
 
         return templates
 
+    def _extract_template_value(self, node: ast.AST) -> Set[str]:
+        """Extract template name(s) from an AST value node."""
+        templates = set()
+
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            templates.add(node.value)
+        elif isinstance(node, ast.List):
+            # Handle template lists: ["template1.html", "template2.html"]
+            for elt in node.elts:
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    templates.add(elt.value)
+
+        return templates
+
+    def _extract_templates_from_call(self, node: ast.Call) -> Set[str]:
+        """Extract template references from a function call."""
+        templates = set()
+        func = node.func
+
+        # Check function name
+        func_name = None
+        if isinstance(func, ast.Name):
+            func_name = func.id
+        elif isinstance(func, ast.Attribute):
+            func_name = func.attr
+
+        # Handle render(request, 'template.html', ...) or
+        # render(request, ['t1.html', 't2.html'], ...)
+        if func_name == "render":
+            if len(node.args) >= 2:
+                templates.update(self._extract_template_value(node.args[1]))
+
+        # Handle TemplateResponse(request, 'template.html', ...) or
+        # TemplateResponse(request, ['t1.html', 't2.html'], ...)
+        elif func_name == "TemplateResponse":
+            if len(node.args) >= 2:
+                templates.update(self._extract_template_value(node.args[1]))
+
+        # Handle loader.get_template('template.html')
+        elif func_name == "get_template":
+            if len(node.args) >= 1:
+                templates.update(self._extract_template_value(node.args[0]))
+
+        return templates
+
+    def _extract_templates_from_function(self, func_node: ast.FunctionDef) -> Set[str]:
+        """Extract template names from a get_template_names method."""
+        templates = set()
+
+        for node in ast.walk(func_node):
+            # Look for return statements with lists
+            if isinstance(node, ast.Return) and node.value:
+                if isinstance(node.value, ast.List):
+                    for elt in node.value.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            templates.add(elt.value)
+                # Handle f-strings and formatted strings (best effort)
+                elif isinstance(node.value, ast.Constant) and isinstance(
+                    node.value.value, str
+                ):
+                    templates.add(node.value.value)
+
+            # Look for string constants that look like templates
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if node.value.endswith((".html", ".htm", ".txt")):
+                    templates.add(node.value)
+
+        return templates
+
     # =========================================================================
-    # Phase 4: Trace Changed Files to URLs
+    # Phase 4: Get Context Processors
+    # =========================================================================
+
+    def _get_context_processors(self) -> Set[str]:
+        """Get the list of context processor module paths."""
+        from django.conf import settings
+
+        context_processors = set()
+
+        try:
+            templates_config = getattr(settings, "TEMPLATES", [])
+            for config in templates_config:
+                options = config.get("OPTIONS", {})
+                processors = options.get("context_processors", [])
+                for processor in processors:
+                    # Extract module path (everything before the last dot)
+                    if "." in processor:
+                        module_path = processor.rsplit(".", 1)[0]
+                        context_processors.add(module_path)
+        except Exception:
+            pass
+
+        return context_processors
+
+    # =========================================================================
+    # Phase 5: Trace Changed Files to URLs
     # =========================================================================
 
     def _trace_changed_files(
         self,
         changed_files: List[str],
         url_view_map: Dict[str, List[str]],
+        redirect_urls: Set[str],
         dependency_graph: Dict[str, Set[str]],
         template_view_map: Dict[str, Set[str]],
+        context_processors: Set[str],
+        settings_files: Set[str],
     ) -> Set[str]:
         """
         Trace changed files to affected URL patterns.
@@ -413,6 +593,12 @@ class Command(BaseCommand):
             module = view_id.rsplit(".", 1)[0]
             view_module_map[module].add(view_id)
 
+        # Get all URLs for "invalidate all templates" scenarios
+        all_urls = set()
+        for urls in url_view_map.values():
+            all_urls.update(urls)
+        all_urls.update(redirect_urls)
+
         for changed_file in changed_files:
             changed_path = Path(changed_file)
 
@@ -428,7 +614,20 @@ class Command(BaseCommand):
                 self.log(f"    Ignored (migrations/tests)")
                 continue
 
-            if self._is_static_file(changed_path):
+            # Check if this is a context processor file - affects ALL templates
+            module = self._file_to_module(changed_path, base_dir)
+            if module and module in context_processors:
+                self.log(f"    -> Context processor change: invalidating all URLs")
+                affected_urls.update(all_urls)
+                continue
+
+            # Check if this is a settings file - could affect everything
+            if changed_str in settings_files:
+                self.log(f"    -> Settings change: invalidating all URLs")
+                affected_urls.update(all_urls)
+                continue
+
+            if self._is_static_file(changed_path, base_dir):
                 # Static files map directly
                 static_path = self._get_static_url_path(changed_path, base_dir)
                 if static_path:
@@ -438,26 +637,26 @@ class Command(BaseCommand):
 
             if self._is_template(changed_path):
                 # Templates -> find views that use them -> URLs
-                template_name = self._get_template_name(changed_path, base_dir)
-                if template_name and template_name in template_view_map:
-                    for view_id in template_view_map[template_name]:
-                        if view_id in url_view_map:
-                            affected_urls.update(url_view_map[view_id])
-                            self.log(f"    -> Template view: {view_id}")
+                template_names = self._get_template_names_for_file(changed_path, base_dir)
+                for template_name in template_names:
+                    if template_name in template_view_map:
+                        for view_id in template_view_map[template_name]:
+                            if view_id in url_view_map:
+                                affected_urls.update(url_view_map[view_id])
+                                self.log(f"    -> Template view: {view_id}")
                 continue
 
             if self._is_url_config(changed_path):
-                # URL config changes could affect any URL, be conservative
-                # Just get the URLs defined in this file
+                # URL config changes - get URLs defined in this file
                 affected = self._get_urls_from_file(changed_path, url_view_map)
                 affected_urls.update(affected)
-                self.log(f"    -> URL config: {len(affected)} URLs")
+                # Also include redirects that might be defined here
+                affected_urls.update(redirect_urls)
+                self.log(f"    -> URL config: {len(affected)} URLs + redirects")
                 continue
 
             if changed_path.suffix == ".py":
                 # Python file - check if it's a view or trace through deps
-                module = self._file_to_module(changed_path, base_dir)
-
                 # Direct view file
                 if module and module in view_module_map:
                     for view_id in view_module_map[module]:
@@ -479,23 +678,67 @@ class Command(BaseCommand):
     def _should_ignore(self, path: Path) -> bool:
         """Check if a file should be ignored."""
         parts = path.parts
+        name = path.name
         return (
             "migrations" in parts
             or "tests" in parts
             or "test" in parts
-            or path.name.startswith("test_")
-            or path.name == "conftest.py"
+            or name.startswith("test_")
+            or name == "conftest.py"
+            or "__pycache__" in parts
+            or ".git" in parts
         )
 
-    def _is_static_file(self, path: Path) -> bool:
+    def _is_static_file(self, path: Path, base_dir: Path) -> bool:
         """Check if a file is a static file."""
+        from django.conf import settings
+
         parts = path.parts
-        return "static" in parts
+
+        # Check standard static directories
+        if "static" in parts:
+            return True
+
+        # Check STATICFILES_DIRS
+        staticfiles_dirs = getattr(settings, "STATICFILES_DIRS", [])
+        for static_dir in staticfiles_dirs:
+            static_path = Path(static_dir)
+            try:
+                path.relative_to(static_path)
+                return True
+            except ValueError:
+                pass
+
+        # Check for assets directories (common pattern)
+        if "assets" in parts and path.suffix in (
+            ".css",
+            ".js",
+            ".png",
+            ".jpg",
+            ".gif",
+            ".svg",
+            ".woff",
+            ".woff2",
+            ".ttf",
+            ".eot",
+        ):
+            return True
+
+        return False
 
     def _is_template(self, path: Path) -> bool:
         """Check if a file is a template."""
         parts = path.parts
-        return "templates" in parts or path.suffix in (".html", ".htm", ".txt")
+        # Check for templates directory
+        if "templates" in parts:
+            return True
+        # Check for cotton components (django-cotton)
+        if "cotton" in parts:
+            return True
+        # Check for common template extensions in non-standard locations
+        if path.suffix in (".html", ".htm") and "static" not in parts:
+            return True
+        return False
 
     def _is_url_config(self, path: Path) -> bool:
         """Check if a file is a URL configuration."""
@@ -506,8 +749,15 @@ class Command(BaseCommand):
         from django.conf import settings
 
         try:
-            # Find 'static' in the path
+            static_url = getattr(settings, "STATIC_URL", "/static/")
+            # Ensure leading slash
+            if not static_url.startswith("/"):
+                static_url = "/" + static_url
+
+            # Find 'static' in the path or check STATICFILES_DIRS
             parts = path.parts
+
+            # Try standard static directory
             static_idx = None
             for i, part in enumerate(parts):
                 if part == "static":
@@ -516,17 +766,39 @@ class Command(BaseCommand):
 
             if static_idx is not None:
                 relative_parts = parts[static_idx + 1 :]
-                static_url = getattr(settings, "STATIC_URL", "/static/")
-                return static_url + "/".join(relative_parts)
+                return static_url.rstrip("/") + "/" + "/".join(relative_parts)
+
+            # Try STATICFILES_DIRS
+            staticfiles_dirs = getattr(settings, "STATICFILES_DIRS", [])
+            for static_dir in staticfiles_dirs:
+                static_path = Path(static_dir)
+                try:
+                    relative = path.relative_to(static_path)
+                    return static_url.rstrip("/") + "/" + str(relative)
+                except ValueError:
+                    pass
+
+            # Try assets directory (CourtListener pattern)
+            if "assets" in parts:
+                assets_idx = parts.index("assets")
+                # Check for static-global or similar
+                remaining = parts[assets_idx + 1 :]
+                if remaining and remaining[0].startswith("static"):
+                    return static_url.rstrip("/") + "/" + "/".join(remaining[1:])
 
         except Exception:
             pass
 
         return None
 
-    def _get_template_name(self, path: Path, base_dir: Path) -> Optional[str]:
-        """Get the template name relative to template directories."""
+    def _get_template_names_for_file(
+        self, path: Path, base_dir: Path
+    ) -> Set[str]:
+        """Get possible template names for a template file."""
+        templates = set()
         parts = path.parts
+
+        # Find 'templates' directory and get relative path
         template_idx = None
         for i, part in enumerate(parts):
             if part == "templates":
@@ -534,9 +806,19 @@ class Command(BaseCommand):
                 break
 
         if template_idx is not None:
-            return "/".join(parts[template_idx + 1 :])
+            # Standard template path
+            template_name = "/".join(parts[template_idx + 1 :])
+            templates.add(template_name)
+            # Also try without leading app directory
+            if len(parts) > template_idx + 2:
+                templates.add("/".join(parts[template_idx + 2 :]))
 
-        return None
+        # Handle cotton components
+        if "cotton" in parts:
+            cotton_idx = parts.index("cotton")
+            templates.add("/".join(parts[cotton_idx:]))
+
+        return templates
 
     def _get_urls_from_file(
         self, path: Path, url_view_map: Dict[str, List[str]]
@@ -598,7 +880,7 @@ class Command(BaseCommand):
         return affected_views
 
     # =========================================================================
-    # Phase 5: Convert URLs to CloudFront Paths
+    # Phase 6: Convert URLs to CloudFront Paths
     # =========================================================================
 
     def _convert_to_cloudfront_paths(self, url_patterns: Set[str]) -> Set[str]:
@@ -622,43 +904,111 @@ class Command(BaseCommand):
         if not pattern.startswith("/"):
             pattern = "/" + pattern
 
-        # Remove trailing regex anchors
+        # Remove regex anchors
+        pattern = pattern.replace("^", "")
         pattern = pattern.rstrip("$")
 
-        # Convert Django path converters to wildcards
-        # <int:pk> -> *
-        # <slug:name> -> *
-        # <str:name> -> *
-        # <uuid:id> -> *
-        # <path:rest> -> * (note: path can contain slashes)
+        # === Step 1: Handle regex named groups FIRST ===
+        # These contain <name> which would be incorrectly matched by Django converters
+        # Use a function to iteratively replace named groups (handles nested parens)
+        pattern = self._replace_named_groups(pattern)
+
+        # === Step 2: Handle non-capturing optional groups (?:...)? ===
+        # These may contain nested named groups that are now wildcards
+        pattern = self._replace_optional_groups(pattern)
+
+        # === Step 3: Handle Django path converters ===
+        # Standard converters: <int:pk>, <slug:name>, <str:name>, <uuid:id>, <path:rest>
         pattern = re.sub(r"<\w+:\w+>", "*", pattern)
+        # Converters with custom names (e.g., <blank-slug:_>)
+        pattern = re.sub(r"<[\w-]+:\w+>", "*", pattern)
+        # Simple converters without type: <pk> (but not inside regex constructs)
         pattern = re.sub(r"<\w+>", "*", pattern)
 
-        # Convert regex patterns to wildcards
-        # (?P<name>...) -> *
-        pattern = re.sub(r"\(\?P<\w+>[^)]+\)", "*", pattern)
+        # === Step 4: Handle remaining regex patterns ===
+        # Character classes with quantifiers: [v34]+, [0-9]+, [a-z]+
+        pattern = re.sub(r"\[[^\]]+\]\+", "*", pattern)
+        pattern = re.sub(r"\[[^\]]+\]\*", "*", pattern)
+        pattern = re.sub(r"\[[^\]]+\]\?", "*", pattern)
+        pattern = re.sub(r"\[[^\]]+\]", "*", pattern)
 
-        # Convert other common regex patterns
-        # \d+ -> *
+        # \d and \w patterns with quantifiers
+        pattern = re.sub(r"\\d\{\d+\}", "*", pattern)
         pattern = re.sub(r"\\d\+", "*", pattern)
-        # \w+ -> *
+        pattern = re.sub(r"\\d\*", "*", pattern)
+        pattern = re.sub(r"\\w\{\d+\}", "*", pattern)
         pattern = re.sub(r"\\w\+", "*", pattern)
-        # [^/]+ -> *
-        pattern = re.sub(r"\[\^/\]\+", "*", pattern)
-        # .+ -> *
-        pattern = re.sub(r"\.\+", "*", pattern)
+        pattern = re.sub(r"\\w\*", "*", pattern)
 
-        # Clean up any remaining regex artifacts
-        pattern = pattern.replace("^", "")
-        pattern = pattern.replace("$", "")
+        # .+ and .* only when preceded by ( or start of pattern (actual regex)
+        # Avoid matching literal URL dots followed by our wildcards
+        pattern = re.sub(r"(?<=\()\.\+", "*", pattern)
+        pattern = re.sub(r"(?<=\()\.\*", "*", pattern)
+
+        # === Step 5: Handle optional trailing slash /? ===
+        pattern = re.sub(r"/\?", "/", pattern)
+
+        # === Step 6: Clean up ===
         pattern = pattern.replace("\\", "")
 
-        # Collapse multiple consecutive wildcards
+        # Remove remaining empty or simple parentheses
+        pattern = re.sub(r"\(\)", "", pattern)
+        pattern = re.sub(r"\(\*\)", "*", pattern)
+
+        # Handle optional wildcard markers: *? -> *
+        pattern = pattern.replace("*?", "*")
+
+        # Collapse multiple consecutive wildcards (but not */* which is valid)
         while "**" in pattern:
             pattern = pattern.replace("**", "*")
 
-        # Collapse */*/  to just */
-        while "*/*/" in pattern:
-            pattern = pattern.replace("*/*/", "*/")
+        # Clean up double slashes
+        while "//" in pattern:
+            pattern = pattern.replace("//", "/")
+
+        return pattern
+
+    def _replace_named_groups(self, pattern: str) -> str:
+        """Replace regex named groups (?P<name>...) with wildcards."""
+        # Handle nested parentheses by iterating
+        while True:
+            # Match (?P<name>content) where content has no unmatched parens
+            match = re.search(r"\(\?P<\w+>([^()]*)\)", pattern)
+            if not match:
+                break
+            pattern = pattern[:match.start()] + "*" + pattern[match.end():]
+
+        # Handle groups with one level of nested parens
+        while True:
+            match = re.search(r"\(\?P<\w+>([^()]*\([^()]*\)[^()]*)*\)", pattern)
+            if not match:
+                break
+            pattern = pattern[:match.start()] + "*" + pattern[match.end():]
+
+        return pattern
+
+    def _replace_optional_groups(self, pattern: str) -> str:
+        """Replace optional groups (?:...)? and (...)? with wildcards."""
+        # Handle non-capturing optional groups (?:...)?
+        while True:
+            # Match (?:content)? where content has no unmatched parens
+            match = re.search(r"\(\?:([^()]*)\)\?", pattern)
+            if not match:
+                break
+            pattern = pattern[:match.start()] + "*" + pattern[match.end():]
+
+        # Handle with one level of nested parens
+        while True:
+            match = re.search(r"\(\?:([^()]*\([^()]*\)[^()]*)*\)\?", pattern)
+            if not match:
+                break
+            pattern = pattern[:match.start()] + "*" + pattern[match.end():]
+
+        # Handle regular optional groups (...)?
+        while True:
+            match = re.search(r"\(([^()]+)\)\?", pattern)
+            if not match:
+                break
+            pattern = pattern[:match.start()] + "*" + pattern[match.end():]
 
         return pattern
